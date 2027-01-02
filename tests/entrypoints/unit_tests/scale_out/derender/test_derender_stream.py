@@ -1808,6 +1808,174 @@ class TestDerenderChatStreamParsed:
         )
         assert state.logprob_context_token_ids == ids
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stop_mode", "include_stop_str_in_output"),
+        [
+            ("eos", False),
+            ("stop_token_id", False),
+            ("explicit_stop_reason", False),
+            ("eos", True),
+        ],
+    )
+    async def test_dropped_stop_token_excluded_from_step_and_replay(
+        self,
+        parsed_derenderer,
+        tokenizer,
+        monkeypatch,
+        stop_mode,
+        include_stop_str_in_output,
+    ):
+        """A stop token dropped by `_drop_stop_token` must not reach
+        `parse_delta` (neither live nor via `_replay` with
+        `preserve_special=True`) or be persisted in `state.output_token_ids`."""
+        eos_id = tokenizer.eos_token_id
+        bang_id = tokenizer.encode("!", add_special_tokens=False)[-1]
+        stop_tok_id = eos_id if stop_mode == "eos" else bang_id
+        reported_stop_reason = (
+            stop_tok_id if stop_mode == "explicit_stop_reason" else None
+        )
+        seen_calls: list[tuple[str, list[int], bool]] = []
+
+        class _RecordingParser(_FakeParser):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.saw_stop_live = False
+                self.saw_stop_in_replay = False
+
+            def parse_delta(
+                self,
+                delta_text,
+                delta_token_ids,
+                request,
+                prompt_token_ids=None,
+                *,
+                finished,
+            ):
+                seen_calls.append((delta_text, list(delta_token_ids), finished))
+                has_stop = stop_tok_id in delta_token_ids or (
+                    delta_text.endswith("!")
+                    if stop_mode != "eos"
+                    else "</s>" in delta_text
+                )
+                if has_stop:
+                    if finished:
+                        self.saw_stop_live = True
+                    else:
+                        self.saw_stop_in_replay = True
+                if finished and not delta_token_ids:
+                    return DeltaMessage(
+                        content="FLUSH_POISONED"
+                        if self.saw_stop_in_replay
+                        else "FLUSH_CLEAN"
+                    )
+                return super().parse_delta(
+                    delta_text,
+                    delta_token_ids,
+                    request,
+                    prompt_token_ids,
+                    finished=finished,
+                )
+
+        monkeypatch.setattr(
+            parsed_derenderer.online_renderer, "parser", _RecordingParser
+        )
+        chunk1_ids = [_FakeParser.CONTENT, stop_tok_id]
+        chat_request = _chat_request(
+            stop_token_ids=[stop_tok_id],
+            include_stop_str_in_output=include_stop_str_in_output,
+            return_token_ids=True,
+            logprobs=True,
+        )
+
+        chunk1, state = await parsed_derenderer.derender_chat_stream(
+            model=MODEL_NAME,
+            generate_chunk=_make_stream_chunk(
+                chunk1_ids,
+                finish_reason="stop",
+                stop_reason=reported_stop_reason,
+                logprobs=_generate_logprobs(chunk1_ids),
+            ),
+            chat_request=chat_request,
+            prompt_token_ids=[11, 12],
+        )
+        # Raw token_ids and logprobs stay intact regardless of stop dropping.
+        assert chunk1.choices[0].token_ids == chunk1_ids
+        assert chunk1.choices[0].logprobs is not None
+        assert len(chunk1.choices[0].logprobs.content) == len(chunk1_ids)
+
+        # Trailing finish-only chunk triggers `_replay` of chunk 1 state.
+        chunk2, _ = await parsed_derenderer.derender_chat_stream(
+            model=MODEL_NAME,
+            generate_chunk=_make_stream_chunk([], finish_reason="stop"),
+            state=state,
+            chat_request=chat_request,
+            prompt_token_ids=[11, 12],
+        )
+
+        if include_stop_str_in_output:
+            assert state.output_token_ids == chunk1_ids
+            assert state.output_chunk_lens == [2]
+            assert chunk1.choices[0].delta.content == "c"
+            assert chunk2.choices[0].delta.content == "FLUSH_POISONED"
+            assert seen_calls[0][1] == chunk1_ids
+            assert seen_calls[1][1] == chunk1_ids
+            assert "</s>" in seen_calls[0][0]
+            assert "</s>" in seen_calls[1][0]
+        else:
+            assert state.output_token_ids == [_FakeParser.CONTENT]
+            assert state.output_chunk_lens == [1]
+            assert chunk1.choices[0].delta.content == "c"
+            assert chunk2.choices[0].delta.content == "FLUSH_CLEAN"
+            assert len(seen_calls) == 3
+            assert seen_calls[0][1] == [_FakeParser.CONTENT]
+            assert seen_calls[0][2] is True
+            assert "!" not in seen_calls[0][0] and "</s>" not in seen_calls[0][0]
+            assert seen_calls[1][1] == [_FakeParser.CONTENT]
+            assert seen_calls[1][2] is False
+            assert "!" not in seen_calls[1][0] and "</s>" not in seen_calls[1][0]
+            assert seen_calls[2] == ("", [], True)
+
+    @pytest.mark.asyncio
+    async def test_lone_dropped_stop_token_uses_empty_finish_fast_path(
+        self, parsed_derenderer, tokenizer, monkeypatch
+    ):
+        """When the only generated token is a dropped stop token,
+        `ChatStreamProcessor.step` must see empty `delta_token_ids` and take
+        its unparsed empty-output fast path without polluting replay state."""
+        eos_id = tokenizer.eos_token_id
+        parse_delta_calls: list[tuple[str, list[int], bool]] = []
+
+        class _UnexpectedCallParser(_FakeParser):
+            def parse_delta(
+                self,
+                delta_text,
+                delta_token_ids,
+                request,
+                prompt_token_ids=None,
+                *,
+                finished,
+            ):
+                parse_delta_calls.append((delta_text, list(delta_token_ids), finished))
+                return DeltaMessage(content="SHOULD_NOT_BE_CALLED")
+
+        monkeypatch.setattr(
+            parsed_derenderer.online_renderer, "parser", _UnexpectedCallParser
+        )
+        chunk, state = await parsed_derenderer.derender_chat_stream(
+            model=MODEL_NAME,
+            generate_chunk=_make_stream_chunk(
+                [eos_id], finish_reason="stop", stop_reason=None
+            ),
+            chat_request=_chat_request(include_stop_str_in_output=False),
+            prompt_token_ids=[11, 12],
+        )
+        assert chunk.choices[0].delta.content is None
+        assert chunk.choices[0].finish_reason == "stop"
+        assert state.output_token_ids == []
+        assert state.output_chunk_lens == []
+        assert parse_delta_calls == []
+
 
 # ---------------------------------------------------------------------------
 # Harmony / GPT-OSS replay — unit, no server

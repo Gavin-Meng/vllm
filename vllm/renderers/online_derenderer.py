@@ -934,9 +934,9 @@ class OnlineDerenderer:
                 delta_tids, choice.finish_reason, choice.stop_reason, chat_request
             )
 
-            if delta_tids or choice.finish_reason is not None:
+            if text_tids or choice.finish_reason is not None:
                 text = ""
-                if delta_tids:
+                if text_tids:
                     text, detok_state = self._detokenize_delta(
                         tokenizer,
                         text_tids,
@@ -945,12 +945,12 @@ class OnlineDerenderer:
                         spaces_between_special_tokens=spaces_between,
                     )
                 delta_message, finish_reason = processor.step(
-                    text, delta_tids, choice.finish_reason, prompt_token_ids
+                    text, text_tids, choice.finish_reason, prompt_token_ids
                 )
 
-            if delta_tids:
-                output_token_ids.extend(delta_tids)
-                output_chunk_lens.append(len(delta_tids))
+            if text_tids:
+                output_token_ids.extend(text_tids)
+                output_chunk_lens.append(len(text_tids))
 
             resolved_logprobs = None
             if choice.logprobs is not None and not hide_metadata:
