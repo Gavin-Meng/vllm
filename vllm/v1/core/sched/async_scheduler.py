@@ -26,8 +26,13 @@ class AsyncScheduler(Scheduler):
         structured_output_spec_decode = (
             scheduler_output.has_structured_output_spec_decode
         )
+        requests = self.requests
+        num_sampled_tokens_per_step = self.num_sampled_tokens_per_step
+        next_decode_eligible_step = self.current_step + self.decode_stagger
+        has_structured_output = scheduler_output.has_structured_output_requests
+        has_spec_decode_tokens = bool(spec_decode_tokens)
         for req_id in scheduler_output.num_scheduled_tokens:
-            request = self.requests[req_id]
+            request = requests[req_id]
             if request.is_prefill_chunk:
                 continue
 
@@ -35,15 +40,15 @@ class AsyncScheduler(Scheduler):
             # plus num_spec_tokens in this scheduling step. Diffusion has no AR
             # bonus token (num_sampled_tokens_per_step == 0) — only the canvas
             # (spec) tokens.
-            cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
-            if (
-                scheduler_output.has_structured_output_requests
-                and request.use_structured_output
-            ):
+            cur_num_spec_tokens = (
+                len(spec_decode_tokens.get(req_id, ())) if has_spec_decode_tokens else 0
+            )
+            if has_structured_output and request.structured_output_request is not None:
                 pending_structured_output_tokens |= request.num_output_placeholders > 0
-                structured_output_spec_decode |= cur_num_spec_tokens > 0
+                if cur_num_spec_tokens > 0:
+                    structured_output_spec_decode = True
             request.num_output_placeholders += (
-                self.num_sampled_tokens_per_step + cur_num_spec_tokens
+                num_sampled_tokens_per_step + cur_num_spec_tokens
             )
             request.num_output_placeholder_steps += 1
             # Add placeholders for the new draft/spec tokens.
@@ -52,7 +57,7 @@ class AsyncScheduler(Scheduler):
 
             # Set the next step index in which this request is eligible to be
             # scheduled for decode (for PP microbatching).
-            request.next_decode_eligible_step = self.current_step + self.decode_stagger
+            request.next_decode_eligible_step = next_decode_eligible_step
 
         scheduler_output.pending_structured_output_tokens = (
             pending_structured_output_tokens

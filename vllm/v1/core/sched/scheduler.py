@@ -877,10 +877,18 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
-            request = self.running[req_index]
-            if input_budget <= draft_slots:
+        running = self.running
+        current_step = self.current_step
+        ec_connector = self.ec_connector
+        max_model_len = self.max_model_len
+        num_sampled_tokens_per_step = self.num_sampled_tokens_per_step
+        need_mamba_block_aligned_split = self.need_mamba_block_aligned_split
+        prefill_chunk_alignment = self.prefill_chunk_alignment
+        while req_index < len(running) and token_budget > 0:
+            max_input_tokens = input_budget - draft_slots
+            if max_input_tokens <= 0:
                 break
+            request = running[req_index]
 
             if self._needs_no_more_steps(request):
                 # Async scheduling: Avoid scheduling an extra step when we are sure that
@@ -889,7 +897,7 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if self.current_step < request.next_decode_eligible_step:
+            if current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
                 req_index += 1
@@ -901,34 +909,39 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if self._ec_transfer_pending(
-                request, request.num_computed_tokens - request.num_output_placeholders
+            num_computed_tokens = request.num_computed_tokens
+            num_output_placeholders = request.num_output_placeholders
+            if ec_connector is not None and self._ec_transfer_pending(
+                request, num_computed_tokens - num_output_placeholders
             ):
                 req_index += 1
                 continue
 
+            num_tokens = len(request._all_token_ids)
             num_new_tokens = (
-                request.num_tokens_with_spec
-                + request.num_output_placeholders
-                - request.num_computed_tokens
+                num_tokens
+                + len(request.spec_token_ids)
+                + num_output_placeholders
+                - num_computed_tokens
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
-            num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+            avail_budget = (
+                token_budget if token_budget < max_input_tokens else max_input_tokens
             )
+            if avail_budget < num_new_tokens:
+                num_new_tokens = avail_budget
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len
-                - request.num_computed_tokens
-                - self.num_sampled_tokens_per_step,
+            max_len_remaining = (
+                max_model_len - num_computed_tokens - num_sampled_tokens_per_step
             )
+            if max_len_remaining < num_new_tokens:
+                num_new_tokens = max_len_remaining
 
             # Apply Mamba alignment before encoder caps.
-            if self.need_mamba_block_aligned_split:
+            if need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
@@ -965,9 +978,13 @@ class Scheduler(SchedulerInterface):
                     encoder_compute_budget - new_encoder_compute_budget
                 )
 
-            num_new_tokens = self._clip_prefill_chunk_end(
-                request, request.num_computed_tokens, num_new_tokens
-            )
+            if (
+                prefill_chunk_alignment > 1
+                or num_computed_tokens + num_new_tokens < num_tokens
+            ):
+                num_new_tokens = self._clip_prefill_chunk_end(
+                    request, num_computed_tokens, num_new_tokens
+                )
 
             if num_new_tokens == 0:
                 for input_id in new_cache_hits or ():
@@ -2166,27 +2183,38 @@ class Scheduler(SchedulerInterface):
         # 3. If some tokens (e.g. spec tokens) are rejected later, the number of
         #    computed tokens will be adjusted in update_from_output.
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        requests = self.requests
+        defer_block_free = self.defer_block_free
+        sched_step_seq = self.sched_step_seq
+        has_structured_output = scheduler_output.has_structured_output_requests
+        inflight_prefills = self._inflight_prefills
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
-            request = self.requests[req_id]
-            request.num_computed_tokens += num_scheduled_token
+            request = requests[req_id]
+            num_computed_tokens = request.num_computed_tokens + num_scheduled_token
+            request.num_computed_tokens = num_computed_tokens
             request.num_in_flight_tokens += num_scheduled_token
-            if self.defer_block_free:
+            if defer_block_free:
                 # Record the in-flight step, to fence deferred block freeing.
-                request.last_sched_seq = self.sched_step_seq
-            request.is_prefill_chunk = request.num_computed_tokens < (
-                request.num_tokens + request.num_output_placeholders
+                request.last_sched_seq = sched_step_seq
+            is_prefill_chunk = num_computed_tokens < (
+                len(request._all_token_ids) + request.num_output_placeholders
             )
-            scheduler_output.has_structured_output_requests |= (
-                request.use_structured_output and not request.is_prefill_chunk
-            )
+            request.is_prefill_chunk = is_prefill_chunk
+            if (
+                not has_structured_output
+                and not is_prefill_chunk
+                and request.structured_output_request is not None
+            ):
+                has_structured_output = True
             # Drop from the in-flight-prefill set once it's no longer prefilling.
-            if not request.is_prefill_chunk:
-                self._inflight_prefills.discard(request)
+            if inflight_prefills and not is_prefill_chunk:
+                inflight_prefills.discard(request)
             # Safe before the step runs: a freed entry stays in the worker's
             # cache until a later step evicts it, and the worker runs steps
             # in order.
-            if request.has_encoder_inputs:
+            if request.mm_features:
                 self._free_encoder_inputs(request)
+        scheduler_output.has_structured_output_requests = has_structured_output
 
         # Clear the finished and preempted request IDs.
         # NOTE: We shouldn't just clear() here because it will also affect
@@ -2282,34 +2310,41 @@ class Scheduler(SchedulerInterface):
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
 
+        send_token_ids = self.use_pp and not self.scheduler_config.async_scheduling
+        empty_blocks = getattr(self.kv_cache_manager, "empty_kv_cache_blocks", None)
+        use_empty_fast_path = type(empty_blocks) is KVCacheBlocks
+        has_spec_decode_tokens = bool(spec_decode_tokens)
+
         for req in running_reqs:
             req_id = req.request_id
             req_ids.append(req_id)
-            is_prefill = req.is_prefill_chunk
             # NOTE: In PP+async scheduling, we consume token ids via a direct GPU
             # broadcast path (`input_batch.prev_sampled_token_ids`), so we can
             # omit this payload.
-            if self.use_pp and not self.scheduler_config.async_scheduling:
+            if send_token_ids:
                 # When using PP, the scheduler sends the sampled tokens back,
                 # because there's no direct communication between the first-
                 # stage worker and the last-stage worker. Otherwise, we don't
                 # need to send the sampled tokens back because the model runner
                 # will cache them.
-                num_tokens = num_scheduled_tokens[req_id] - len(
-                    spec_decode_tokens.get(req_id, ())
+                num_tokens = num_scheduled_tokens[req_id] - (
+                    len(spec_decode_tokens.get(req_id, ()))
+                    if has_spec_decode_tokens
+                    else 0
                 )
-                token_ids = req.all_token_ids[
-                    req.num_computed_tokens : req.num_computed_tokens + num_tokens
-                ]
+                num_computed = req.num_computed_tokens
+                token_ids = req._all_token_ids[num_computed : num_computed + num_tokens]
                 new_token_ids.append(token_ids)
-            new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
-            )
+            new_blocks = req_to_new_blocks[req_id]
+            if use_empty_fast_path and new_blocks is empty_blocks:
+                new_block_ids.append(None)
+            else:
+                new_block_ids.append(new_blocks.get_block_ids(allow_none=True))
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(
-                req.num_output_tokens + req.num_output_placeholders
+                len(req._output_token_ids) + req.num_output_placeholders
             )
-            if iteration_details is not None and not is_prefill:
+            if iteration_details is not None and not req.is_prefill_chunk:
                 # Count decode requests here; all other scheduled reqs are prefills
                 iteration_details.num_decode_requests += 1
                 iteration_details.num_decode_tokens += num_scheduled_tokens[req_id]
@@ -2763,7 +2798,8 @@ class Scheduler(SchedulerInterface):
         # outputs with sample logprobs, gathered into one batch per client.
         logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         # Updates dropped on arrival precede outputs of any later update.
-        self._emit_dropped_streaming_updates(outputs)
+        if self.dropped_streaming_updates:
+            self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
@@ -2808,9 +2844,21 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        requests = self.requests
+        scheduled_spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
+        has_spec_decode_tokens = bool(scheduled_spec_decode_tokens)
+        prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
+        has_prompt_logprobs = bool(prompt_logprobs_dict)
+        prompt_token_id_logprobs_dict = (
+            model_runner_output.prompt_token_id_logprobs_dict
+        )
+        has_prompt_token_id_logprobs = bool(prompt_token_id_logprobs_dict)
+        num_spec_tokens = self.num_spec_tokens
+        spec_decode_detailed = self.spec_decode_metrics_level == "detailed"
+        finished_status_threshold = RequestStatus.PREEMPTED
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
-            request = self.requests.get(req_id)
+            request = requests.get(req_id)
             output_is_stale = False
             if request is not None:
                 request.num_in_flight_tokens -= num_tokens_scheduled
@@ -2822,7 +2870,7 @@ class Scheduler(SchedulerInterface):
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
                 continue
-            if request is None or request.is_finished():
+            if request is None or request.status > finished_status_threshold:
                 # The request is already finished. This can happen if the
                 # request is aborted while the model is executing it (e.g.,
                 # in pipeline parallelism or in async scheduling).
@@ -2842,7 +2890,9 @@ class Scheduler(SchedulerInterface):
             )
 
             scheduled_spec_token_ids = (
-                scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                scheduled_spec_decode_tokens.get(req_id)
+                if has_spec_decode_tokens
+                else None
             )
             if (not output_is_stale and request.num_output_placeholder_steps > 0) and (
                 generated_token_ids or scheduled_spec_token_ids
@@ -2859,8 +2909,9 @@ class Scheduler(SchedulerInterface):
                 else:
                     # The (out-of-tree) model runner does not report the counts.
                     num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
-                num_sampled = self.num_sampled_tokens_per_step
-                num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                num_accepted = max(
+                    len(generated_token_ids) - self.num_sampled_tokens_per_step, 0
+                )
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
@@ -2884,7 +2935,7 @@ class Scheduler(SchedulerInterface):
                     )
 
             # Frees inputs held back by pending output placeholders.
-            if request.has_encoder_inputs:
+            if request.mm_features:
                 self._free_encoder_inputs(request)
 
             stopped = False
@@ -2960,21 +3011,21 @@ class Scheduler(SchedulerInterface):
                 routed_experts = self.aux_output_connector.take_output(
                     request, model_runner_output.aux_output_connector_output
                 )
-            if should_emit_output:
+            if should_emit_output and request.prefill_stats is not None:
                 prefill_stats = request.take_prefill_stats()
-                if prefill_stats is not None:
-                    prefill_stats.finalize(
-                        self.kv_cache_manager.estimate_cached_tokens(request)
+                assert prefill_stats is not None
+                prefill_stats.finalize(
+                    self.kv_cache_manager.estimate_cached_tokens(request)
+                )
+                params = request.sampling_params
+                if params is not None and self.vllm_config.watermark_config:
+                    # Report the flag after enforcement; the sampler skips
+                    # greedy and trace replay rows.
+                    watermarking = bool(
+                        params.watermarking
+                        and params.temperature != 0
+                        and params.trace_decode_token_ids is None
                     )
-                    params = request.sampling_params
-                    if params is not None and self.vllm_config.watermark_config:
-                        # Report the flag after enforcement; the sampler skips
-                        # greedy and trace replay rows.
-                        watermarking = bool(
-                            params.watermarking
-                            and params.temperature != 0
-                            and params.trace_decode_token_ids is None
-                        )
 
             # Extract sample logprobs before stop handling can replace the
             # sampling parameters for a streaming continuation.
@@ -3024,8 +3075,14 @@ class Scheduler(SchedulerInterface):
                 request.num_nans_in_logits = num_nans_in_logits[req_id]
 
             # Get prompt logprobs for this request.
-            prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
-            prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
+            prompt_logprobs_tensors = (
+                prompt_logprobs_dict.get(req_id) if has_prompt_logprobs else None
+            )
+            prompt_token_id_logprobs = (
+                prompt_token_id_logprobs_dict.get(req_id)
+                if has_prompt_token_id_logprobs
+                else None
+            )
             if should_emit_output:
                 client_outputs = outputs[request.client_index]
                 if num_logprob_positions is not None:
@@ -3043,11 +3100,14 @@ class Scheduler(SchedulerInterface):
                         prompt_token_id_logprobs=prompt_token_id_logprobs,
                         pooling_output=pooler_output,
                         stop_reason=request.stop_reason,
-                        events=request.take_events(),
+                        events=request.take_events() if request.events else None,
                         prefill_stats=prefill_stats,
-                        spec_decode_stats=request.take_spec_decode_stats(
-                            self.num_spec_tokens,
-                            self.spec_decode_metrics_level == "detailed",
+                        spec_decode_stats=(
+                            request.take_spec_decode_stats(
+                                num_spec_tokens, spec_decode_detailed
+                            )
+                            if request.pending_spec_decode_steps is not None
+                            else None
                         ),
                         kv_transfer_params=kv_transfer_params,
                         ec_transfer_params=ec_transfer_params,
@@ -3388,7 +3448,20 @@ class Scheduler(SchedulerInterface):
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
     ) -> tuple[list[int], bool]:
+        max_model_len = self.max_model_len
         num_new_tokens = len(new_token_ids)
+        if num_new_tokens == 1:
+            output_token_id = new_token_ids[0]
+            request._output_token_ids.append(output_token_id)
+            request._all_token_ids.append(output_token_id)
+            if request._block_hasher is not None:
+                request.update_block_hashes()
+            stopped = check_stop(request, max_model_len)
+            if not is_stale and request.num_output_placeholders > 0:
+                request.num_output_placeholders -= 1
+                assert request.num_output_placeholders >= 0
+            return new_token_ids, stopped
+
         # Append generated tokens and check for stop. Note that if
         # a request is still being prefilled, we expect the model runner
         # to return empty token ids for the request.
@@ -3398,7 +3471,7 @@ class Scheduler(SchedulerInterface):
 
             # Check for stop and update request state.
             # This must be called before we make the EngineCoreOutput.
-            stopped = check_stop(request, self.max_model_len)
+            stopped = check_stop(request, max_model_len)
             if stopped:
                 # num_computed_tokens covers all new tokens but the last one.
                 # Keep that true after trimming: resumable requests resume from it.

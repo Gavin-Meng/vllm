@@ -916,14 +916,18 @@ def report_usage_stats(
 
 
 _PROFILER_FUNC = None
+_NOOP_CONTEXT = contextlib.nullcontext()
 
 
 def record_function_or_nullcontext(name: str) -> AbstractContextManager:
     global _PROFILER_FUNC
 
     # fast path assume it is set
-    if _PROFILER_FUNC is not None:
-        return _PROFILER_FUNC(name)
+    func = _PROFILER_FUNC
+    if func is not None:
+        if func is contextlib.nullcontext:
+            return _NOOP_CONTEXT
+        return func(name)
 
     func = contextlib.nullcontext
     if envs.VLLM_CUSTOM_SCOPES_FOR_PROFILING:
@@ -934,6 +938,8 @@ def record_function_or_nullcontext(name: str) -> AbstractContextManager:
         func = nvtx.annotate
 
     _PROFILER_FUNC = func
+    if func is contextlib.nullcontext:
+        return _NOOP_CONTEXT
     return func(name)
 
 

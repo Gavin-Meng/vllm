@@ -101,7 +101,8 @@ def check_stop(request: Request, max_model_len: int) -> bool:
     sampling_params = request.sampling_params
     assert sampling_params is not None
 
-    last_token_id = request.output_token_ids[-1]
+    output_token_ids = request._output_token_ids
+    last_token_id = output_token_ids[-1]
     if last_token_id == sampling_params.eos_token_id:
         request.status = RequestStatus.FINISHED_STOPPED
         return True
@@ -111,9 +112,10 @@ def check_stop(request: Request, max_model_len: int) -> bool:
         request.stop_reason = last_token_id
         return True
 
+    num_output_tokens = len(output_token_ids)
     if (
-        request.num_tokens >= max_model_len
-        or request.num_output_tokens >= request.max_tokens
+        len(request._all_token_ids) >= max_model_len
+        or num_output_tokens >= request.max_tokens
     ):
         request.status = RequestStatus.FINISHED_LENGTH_CAPPED
         return True
@@ -123,13 +125,13 @@ def check_stop(request: Request, max_model_len: int) -> bool:
     # If you decide to change the order, first look at these PRs please:
     # 47489, 49521, and 51299
     # These PRs show some reasoning about the order of checks
-    if request.num_output_tokens < sampling_params.min_tokens:
+    if num_output_tokens < sampling_params.min_tokens:
         return False
 
     repetition_detection = sampling_params.repetition_detection
     if repetition_detection is not None and (
         check_sequence_repetition(
-            request.output_token_ids,
+            output_token_ids,
             repetition_detection,
         )
     ):
