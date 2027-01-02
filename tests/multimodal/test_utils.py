@@ -11,6 +11,8 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalSharedField,
     PlaceholderRange,
+    batched_tensors_equal,
+    nested_tensors_equal,
 )
 from vllm.multimodal.utils import (
     argsort_mm_positions,
@@ -309,3 +311,102 @@ def test_group_and_batch_mm_items_split_by_shared_data():
 
     res = group_and_batch_mm_items([item1, item2, item3, item4, item5])
     assert [num_items for num_items, _ in res] == [2, 1, 1, 1]
+
+
+def test_batched_tensors_equal_requires_matching_keys():
+    t = torch.tensor([1, 2, 3], dtype=torch.int64)
+    empty: dict[str, torch.Tensor] = {}
+
+    assert batched_tensors_equal(empty, empty)
+    assert batched_tensors_equal({"a": t}, {"a": t.clone()})
+    assert not batched_tensors_equal({"a": t}, {"a": t, "b": t})
+    assert not batched_tensors_equal({"a": t, "b": t}, {"a": t})
+    assert not batched_tensors_equal({"a": t}, {"b": t})
+    assert not batched_tensors_equal({"a": t}, {"a": t.to(torch.int32)})
+
+
+def test_nested_tensors_equal_dtypes_shapes_identity_and_containers(monkeypatch):
+    t_i64 = torch.tensor([1, 2, 3], dtype=torch.int64)
+    t_i32 = t_i64.to(torch.int32)
+    t_f32 = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    t_bf16 = t_f32.to(torch.bfloat16)
+    t_inf = torch.tensor([1.0, float("inf")], dtype=torch.float32)
+    t_nan = torch.tensor([1.0, float("nan")], dtype=torch.float32)
+
+    assert nested_tensors_equal(t_i64, t_i64.clone())
+    assert nested_tensors_equal(t_f32, t_bf16, check_dtype=False)
+    assert not nested_tensors_equal(t_f32, t_bf16, check_dtype=True)
+    assert not nested_tensors_equal(t_i64, t_i32, check_dtype=True)
+    assert nested_tensors_equal(t_i64, t_i32, check_dtype=False)
+    assert not nested_tensors_equal(torch.zeros(2, 3), torch.zeros(3, 2))
+    assert not nested_tensors_equal(torch.zeros(2, 3), torch.zeros(6))
+    assert nested_tensors_equal(t_inf, t_inf)
+    assert not nested_tensors_equal(t_nan, t_nan)
+    assert nested_tensors_equal([t_i64, (t_f32,)], [t_i64.clone(), (t_f32.clone(),)])
+    assert not nested_tensors_equal([t_i64], (t_i64,))
+    assert not nested_tensors_equal(t_i64, [t_i64])
+    assert not nested_tensors_equal([t_i64], t_i64)
+    assert not nested_tensors_equal(t_i64, None)
+    assert not nested_tensors_equal(None, t_i64)
+    assert not nested_tensors_equal(1, t_i64)
+    assert nested_tensors_equal(3.14, 3.14)
+    assert not nested_tensors_equal(float("nan"), float("nan"))
+
+    # Dtype mismatch with check_dtype=True must short-circuit before
+    # invoking torch.equal (which ignores dtypes and casts/scans elements).
+    def _fail_torch_equal(*args, **kwargs):
+        raise AssertionError("torch.equal should have been short-circuited")
+
+    monkeypatch.setattr(torch, "equal", _fail_torch_equal)
+    assert not nested_tensors_equal(t_f32, t_bf16, check_dtype=True)
+    assert not nested_tensors_equal(t_i64, t_i32, check_dtype=True)
+    assert not nested_tensors_equal(t_i64, [t_i64])
+
+
+def test_multimodal_field_elem_equality_compares_field_attrs_first(monkeypatch):
+    data = torch.tensor([1, 2, 3], dtype=torch.int64)
+    nested = [torch.tensor([1, 2], dtype=torch.int64)]
+
+    # Differing field attributes must compare unequal even with identical data.
+    assert MultiModalFieldElem(
+        data, MultiModalBatchedField(keep_on_cpu=False)
+    ) != MultiModalFieldElem(data, MultiModalBatchedField(keep_on_cpu=True))
+    assert MultiModalFieldElem(
+        data, MultiModalFlatField(slices=[slice(0, 2)], dim=0)
+    ) != MultiModalFieldElem(data, MultiModalFlatField(slices=[slice(0, 2)], dim=1))
+    assert MultiModalFieldElem(
+        data, MultiModalFlatField(slices=[slice(0, 2)], dim=0)
+    ) != MultiModalFieldElem(data, MultiModalFlatField(slices=[slice(0, 3)], dim=0))
+    assert MultiModalFieldElem(
+        data, MultiModalSharedField(batch_size=1)
+    ) != MultiModalFieldElem(data, MultiModalSharedField(batch_size=4))
+
+    # Matching fields with matching data (regardless of skip_mm_cache or None).
+    shared_field = MultiModalSharedField(batch_size=2)
+    assert MultiModalFieldElem(
+        data, shared_field, skip_mm_cache=False
+    ) == MultiModalFieldElem(data.clone(), shared_field, skip_mm_cache=True)
+    assert MultiModalFieldElem(None, shared_field) == MultiModalFieldElem(
+        None, MultiModalSharedField(batch_size=2)
+    )
+    assert MultiModalFieldElem(None, shared_field) != MultiModalFieldElem(
+        None, MultiModalSharedField(batch_size=3)
+    )
+    assert MultiModalFieldElem(None, shared_field) != MultiModalFieldElem(
+        nested, shared_field
+    )
+    assert MultiModalFieldElem(nested, shared_field) != MultiModalFieldElem(
+        None, shared_field
+    )
+
+    # Field mismatch must short-circuit before comparing tensor data.
+    def _fail_torch_equal(*args, **kwargs):
+        raise AssertionError("torch.equal should not run when fields differ")
+
+    monkeypatch.setattr(torch, "equal", _fail_torch_equal)
+    assert MultiModalFieldElem(
+        data, MultiModalBatchedField(keep_on_cpu=False)
+    ) != MultiModalFieldElem(data, MultiModalBatchedField(keep_on_cpu=True))
+    assert MultiModalFieldElem(data, MultiModalBatchedField()) != MultiModalFieldElem(
+        data, MultiModalFlatField(slices=[slice(0, 3)])
+    )

@@ -238,21 +238,15 @@ def nested_tensors_equal(
 
     If `check_dtype` is `True`, the tensors must have the same dtype.
     """
-    check_dtype_func = lambda a, b, check_dtype: (
-        a.dtype == b.dtype if check_dtype else True
-    )
     if isinstance(a, torch.Tensor):
-        return (
-            isinstance(b, torch.Tensor)
-            and torch.equal(a, b)
-            and check_dtype_func(a, b, check_dtype)
-        )
-    elif isinstance(b, torch.Tensor):
-        return (
-            isinstance(a, torch.Tensor)
-            and torch.equal(b, a)
-            and check_dtype_func(b, a, check_dtype)
-        )
+        if not isinstance(b, torch.Tensor):
+            return False
+        if check_dtype and a.dtype != b.dtype:
+            return False
+        return torch.equal(a, b)
+
+    if isinstance(b, torch.Tensor):
+        return False
 
     if isinstance(a, list):
         return (
@@ -260,24 +254,12 @@ def nested_tensors_equal(
             and len(a) == len(b)
             and all(nested_tensors_equal(a_, b_, check_dtype) for a_, b_ in zip(a, b))
         )
-    if isinstance(b, list):
-        return (
-            isinstance(a, list)
-            and len(b) == len(a)
-            and all(nested_tensors_equal(b_, a_, check_dtype) for b_, a_ in zip(b, a))
-        )
 
     if isinstance(a, tuple):
         return (
             isinstance(b, tuple)
             and len(a) == len(b)
             and all(nested_tensors_equal(a_, b_, check_dtype) for a_, b_ in zip(a, b))
-        )
-    if isinstance(b, tuple):
-        return (
-            isinstance(a, tuple)
-            and len(b) == len(a)
-            and all(nested_tensors_equal(b_, a_, check_dtype) for b_, a_ in zip(b, a))
         )
 
     # Both a and b are scalars
@@ -337,7 +319,9 @@ def batched_tensors_equal(a: BatchedTensorInputs, b: BatchedTensorInputs) -> boo
     """Equality check between
     [`BatchedTensorInputs`][vllm.multimodal.inputs.BatchedTensorInputs] objects.
     """
-    return all(k in b and nested_tensors_equal(a[k], b[k]) for k in a)
+    return len(a) == len(b) and all(
+        k in b and nested_tensors_equal(a[k], b[k]) for k in a
+    )
 
 
 @dataclass(slots=True)
@@ -445,14 +429,13 @@ class MultiModalFieldElem:
         if not isinstance(other, self.__class__):
             return False
 
-        if self.data is None:
-            data_equal = other.data is None
-        elif other.data is None:
-            data_equal = self.data is None
-        else:
-            data_equal = nested_tensors_equal(self.data, other.data)
+        if self.field is not other.field and self.field != other.field:
+            return False
 
-        return data_equal and type(self.field) is type(other.field)  # noqa: E721
+        if self.data is None or other.data is None:
+            return self.data is other.data
+
+        return nested_tensors_equal(self.data, other.data)
 
 
 @dataclass(frozen=True, kw_only=True)
